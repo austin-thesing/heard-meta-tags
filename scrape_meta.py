@@ -5,6 +5,9 @@ import io
 import os
 import sys
 import time
+import html
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import List, Set, Tuple
 from urllib.parse import urlparse, urlsplit
@@ -192,38 +195,69 @@ def collect_all_sitemap_urls() -> List[str]:
     return deduped
 
 
+def clean_text(text: str) -> str:
+    if not text:
+        return ""
+    # Decode HTML entities
+    cleaned = html.unescape(text)
+    # Normalize unicode
+    cleaned = unicodedata.normalize("NFKC", cleaned)
+    # Replace non-breaking and narrow spaces with regular space
+    cleaned = cleaned.replace("\u00A0", " ")  # NBSP
+    cleaned = cleaned.replace("\u202F", " ")  # narrow no-break space
+    cleaned = cleaned.replace("\u2009", " ")  # thin space
+    cleaned = cleaned.replace("\u200A", " ")  # hair space
+    # Remove zero-width chars
+    cleaned = re.sub(r"[\u200B-\u200D\uFEFF]", "", cleaned)
+    # Convert smart punctuation to ASCII-friendly forms
+    replacements = {
+        "\u2018": "'",  # left single quote
+        "\u2019": "'",  # right single quote
+        "\u201C": '"',   # left double quote
+        "\u201D": '"',   # right double quote
+        "\u2013": "-",  # en dash
+        "\u2014": "-",  # em dash
+        "\u2026": "...",  # ellipsis
+    }
+    for src, dst in replacements.items():
+        cleaned = cleaned.replace(src, dst)
+    # Collapse whitespace
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
 def extract_title_and_description(url: str) -> Tuple[str, str]:
     try:
         resp = http_get(url)
-        html = resp.text
+        html_text = resp.text
     except Exception as e:
         print(f"Failed to fetch {url}: {e}", file=sys.stderr)
         return "", ""
 
-    soup = BeautifulSoup(html, "lxml")
+    soup = BeautifulSoup(html_text, "lxml")
 
     # Title
     title_text = ""
     title_tag = soup.find("title")
     if title_tag and title_tag.text:
-        title_text = title_tag.text.strip()
+        title_text = clean_text(title_tag.text)
 
     # Meta description: try standard then fallbacks
     description_text = ""
     # name=description
     tag = soup.find("meta", attrs={"name": lambda v: v and v.lower() == "description"})
     if tag and tag.get("content"):
-        description_text = tag["content"].strip()
+        description_text = clean_text(tag["content"])  # type: ignore[index]
     if not description_text:
         # property=og:description
         tag = soup.find("meta", attrs={"property": "og:description"})
         if tag and tag.get("content"):
-            description_text = tag["content"].strip()
+            description_text = clean_text(tag["content"])  # type: ignore[index]
     if not description_text:
         # twitter:description
         tag = soup.find("meta", attrs={"name": "twitter:description"})
         if tag and tag.get("content"):
-            description_text = tag["content"].strip()
+            description_text = clean_text(tag["content"])  # type: ignore[index]
 
     return title_text, description_text
 
@@ -281,7 +315,8 @@ def write_csv(rows: List[PageMeta]) -> None:
         "Status",  # manual toggle column
     ]
 
-    with open(CSV_PATH, "w", newline="", encoding="utf-8") as f:
+    # Use UTF-8 with BOM to help Excel auto-detect encoding
+    with open(CSV_PATH, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
         writer.writerow(headers)
         for r in rows:
